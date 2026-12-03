@@ -1,2 +1,69 @@
-# Codex-Auto-Resume-
-I created a simple python program, that watches your codex chats, then start the process when the limit is over.
+# Codex Watchdog
+
+A small, local Python utility that monitors a selected Codex conversation and attempts to resume its unfinished task after a confirmed usage-limit failure and quota reset. It does not bypass usage limits, switch accounts, or purchase credits.
+
+## Features
+
+- Lists recent local Codex sessions, or accepts an explicit thread ID.
+- Monitors the latest turn and checks reported rolling usage windows.
+- Waits until the official Codex interface reports available quota before attempting to resume the same thread.
+- Stops on normal completion, unrelated errors, or requests for human input or approval.
+- Uses Python's standard library; no pip dependencies or separate watchdog login.
+
+## Requirements
+
+- Python 3.9 or later.
+- The official [Codex CLI](https://github.com/openai/codex) installed and authenticated using ChatGPT.
+- An existing local OpenAI Codex conversation with an accessible project directory.
+- A computer that remains awake while the watchdog runs.
+
+The initial version was tested for local session discovery, quota detection and reset-time reporting on Windows with Codex CLI 0.173.0. Automatic resumption after an actual quota reset has not yet been verified end to end. Other operating systems and CLI versions are not certified compatible.
+
+## Quick start (Windows PowerShell)
+
+Download or clone this repository. Open PowerShell in its directory and check the prerequisites:
+
+```powershell
+python --version
+codex --version
+codex login status
+```
+
+If necessary, use `codex login` to sign in through the official Codex CLI. The watchdog never asks for your password or an API key.
+
+First run in read-only monitoring mode:
+
+```powershell
+python codex_watchdog.py --dry-run
+```
+
+Select the session you want to monitor. Dry-run mode never sends a continuation message. It can remain active until the quota becomes available.
+
+To enable resumption, stop the dry run with Ctrl+C, then run:
+
+```powershell
+python codex_watchdog.py
+```
+
+Select the conversation and type `YES` to authorize unattended project edits. Keep the computer awake and the terminal running. Press Ctrl+C to stop the watchdog; check Codex separately before restarting because an already submitted turn may still have side effects.
+
+Optional arguments:
+
+```powershell
+python codex_watchdog.py --help
+python codex_watchdog.py --thread YOUR_THREAD_ID --dry-run
+python codex_watchdog.py --codex "C:\path\to\codex.exe" --dry-run
+```
+
+## Privacy and safety
+
+The Python script does not read authentication files, collect credentials, implement a network client, or write persistent logs. It launches the local official Codex executable and communicates through its app-server JSON-RPC interface. Codex itself handles authentication and communicates with OpenAI. Session titles, identifiers and local project paths are printed in the terminal. Do not share screenshots containing sensitive information.
+
+The watchdog rejects server requests for approval or user input. Resumed turns request workspace-write sandboxing and restricted network access. Codex can nevertheless modify project files; review the original task, maintain backups or version control, and do not use the watchdog for unattended sensitive operations. Do not interact with the same thread concurrently from another Codex window. This is an unofficial utility, not an OpenAI product or a security-audited application.
+
+## Known limitations
+
+- Some Codex installations return duplicate entries with identical thread IDs. These refer to the same conversation.
+- The utility requires compatible local app-server methods and response formats; changes in Codex may break it.
+- No automatic resume is attempted after ordinary task completion or an unrecognized failure. If a quota reset cannot be verified, it stops or continues waiting instead of guessing.
+- This initial version has not yet passed a live end-to-end automatic-resume test. Use dry-run mode first.

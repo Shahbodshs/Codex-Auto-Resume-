@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 POLL = 60
 LOG_PATH = None
 MAX_READ_RETRIES = 12
@@ -44,7 +44,22 @@ class RpcRejected(Stop):
         self.quota = any(x in message for x in ('usage limit', 'usage quota', 'weekly limit', '5-hour limit', 'five-hour limit', 'usagelimitexceeded'))
         self.transient = self.code in (-32603, -32000, -32001, -32002) and not any(x in message for x in ('unauthorized', 'authentication', 'permission', 'forbidden', 'invalid', 'not found'))
         self.category = ('quota' if self.quota else 'temporary/server error' if self.transient else 'request rejected')
-        super().__init__(f'Codex rejected {method} (code {self.code}; {self.category}).')
+        data = error.get('data')
+        data = data if isinstance(data, dict) else {}
+        hint = ''
+        if method == 'thread/resume' and self.code == -32600:
+            if any(x in message for x in ('active writer', 'open in another app', 'thread-store conflict')):
+                self.category = 'conversation owned by another Codex process'
+                hint = ' Fully quit Codex Desktop and other Codex clients, then retry. Do not delete lock files.'
+            elif data.get('type') == 'modelProviderMismatch':
+                self.category = 'model provider mismatch'
+                hint = ' Restore the original OpenAI provider configuration and retry.'
+            elif data.get('reason') == 'serverShuttingDown':
+                self.category = 'server shutting down'
+                self.transient = True
+            else:
+                hint = ' Fully quit other Codex clients and run --check-resume. If it persists, check Codex configuration and version.'
+        super().__init__(f'Codex rejected {method} (code {self.code}; {self.category}).{hint}')
 
 
 def say(message):
@@ -297,6 +312,23 @@ def prepare_resume(s, thread_id, cwd, failed_id):
     s.pending.clear()
 
 
+def preflight(exe, thread_id, cwd, required=False):
+    # Opening the thread can acquire its writer temporarily, but never starts a turn.
+    # Use the same resume request as active mode, then close our own app-server.
+    with Server(exe) as s:
+        turn = latest(s, thread_id)
+        if not quota_failure(turn):
+            if required:
+                raise Stop('Resume check requires a turn that failed due to a usage limit.')
+            say('Resume preflight skipped: no current quota failure.')
+            return
+        if not turn.get('id'):
+            raise Stop('Missing turn ID.')
+        say('Testing conversation access before waiting for quota.')
+        prepare_resume(s, thread_id, cwd, turn['id'])
+    say('Resume preflight passed. No continuation sent; local test server closed.')
+
+
 def resume(s, thread_id, cwd):
     # From here, a lost reply is ambiguous. Never automatically resubmit.
     say('Submitting one continuation to the original conversation.')
@@ -418,7 +450,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--codex', help='Path to your trusted official Codex CLI executable')
     p.add_argument('--thread', help='Exact local thread ID (otherwise choose from a list)')
-    p.add_argument('--dry-run', action='store_true', help='Monitor but never submit a message')
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument('--dry-run', action='store_true', help='Monitor but never submit a message')
+    mode.add_argument('--check-resume', action='store_true', help='Test opening a quota-failed thread now without starting a turn')
     p.add_argument('--no-log', action='store_true', help='Disable local diagnostic log')
     p.add_argument('--version', action='version', version=VERSION)
     args = p.parse_args()
@@ -434,8 +468,13 @@ def main():
               'Only quota failures are resumed. No credentials or approvals are requested.\n'
               'Resumed turns use workspace-write, restricted network and on-request approvals.\n'
               'Codex may edit project files. Use version control/backups.')
-        if not args.dry_run and input('Type YES to authorize unattended project edits: ') != 'YES':
-            raise Stop('Cancelled.')
+        if args.check_resume:
+            preflight(exe, tid, cwd, required=True)
+            return 0
+        if not args.dry_run:
+            if input('Type YES to authorize unattended project edits: ') != 'YES':
+                raise Stop('Cancelled.')
+            preflight(exe, tid, cwd)
         watch(exe, tid, cwd, args.dry_run)
         return 0
     except KeyboardInterrupt:

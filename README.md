@@ -1,5 +1,7 @@
 # Codex Watchdog
 
+**Version 0.1.1 (Beta)**
+
 A small, local Python utility that monitors a selected Codex conversation and attempts to resume its unfinished task after a confirmed usage-limit failure and quota reset. It does not bypass usage limits, switch accounts, or purchase credits.
 
 ## Features
@@ -57,13 +59,26 @@ python codex_watchdog.py --codex "C:\path\to\codex.exe" --dry-run
 
 ## Privacy and safety
 
-The Python script does not read authentication files, collect credentials, implement a network client, or write persistent logs. It launches the local official Codex executable and communicates through its app-server JSON-RPC interface. Codex itself handles authentication and communicates with OpenAI. Session titles, identifiers and local project paths are printed in the terminal. Do not share screenshots containing sensitive information.
+The Python script does not read authentication files, collect credentials, or implement a network client. It launches the local official Codex executable and communicates through its app-server JSON-RPC interface. Codex itself handles authentication and communicates with OpenAI. Session titles, identifiers and local project paths are printed in the terminal. Do not share screenshots containing sensitive information.
 
 The watchdog rejects server requests for approval or user input. Resumed turns request workspace-write sandboxing and restricted network access. Codex can nevertheless modify project files; review the original task, maintain backups or version control, and do not use the watchdog for unattended sensitive operations. Do not interact with the same thread concurrently from another Codex window. This is an unofficial utility, not an OpenAI product or a security-audited application.
 
 ## Known limitations
 
-- Some Codex installations return duplicate entries with identical thread IDs. These refer to the same conversation.
+- Duplicate thread IDs are filtered from the session list.
+- Temporary connection failures before submission are retried with bounded backoff. Ambiguous submissions are not automatically repeated.
 - The utility requires compatible local app-server methods and response formats; changes in Codex may break it.
 - No automatic resume is attempted after ordinary task completion or an unrecognized failure. If a quota reset cannot be verified, it stops or continues waiting instead of guessing.
-- This initial version has not yet passed a live end-to-end automatic-resume test. Use dry-run mode first.
+- Version 0.1.1 passed 10 offline simulated regression tests. Live end-to-end resumption after an actual quota reset remains unverified. Use dry-run mode first.
+
+## Diagnostic log (v0.1.1)
+
+By default, the watchdog records local timestamps, quota percentages, controlled status messages and sanitized error categories in `~/.codex-watchdog/watchdog.log`. It does not record conversation content, account credentials, session IDs, project paths or raw server responses. The log stays on your computer and survives shutdown. It is not uploaded. Disable logging with `--no-log`.
+
+To inspect it on Windows:
+
+```powershell
+Get-Content "$HOME\.codex-watchdog\watchdog.log" -Tail 30
+```
+
+If troubleshooting, review the log before sharing it. Keep your computer awake until the resumed task finishes. A scheduled shutdown can interrupt an active turn.

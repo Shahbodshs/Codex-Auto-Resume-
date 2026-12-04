@@ -1,6 +1,6 @@
 # Codex Watchdog
 
-**Version 0.1.1 (Beta)**
+**Version 0.1.2 (Beta)**
 
 A small, local Python utility that monitors a selected Codex conversation and attempts to resume its unfinished task after a confirmed usage-limit failure and quota reset. It does not bypass usage limits, switch accounts, or purchase credits.
 
@@ -61,7 +61,7 @@ python codex_watchdog.py --codex "C:\path\to\codex.exe" --dry-run
 
 The Python script does not read authentication files, collect credentials, or implement a network client. It launches the local official Codex executable and communicates through its app-server JSON-RPC interface. Codex itself handles authentication and communicates with OpenAI. Session titles, identifiers and local project paths are printed in the terminal. Do not share screenshots containing sensitive information.
 
-The watchdog rejects server requests for approval or user input. Resumed turns request workspace-write sandboxing and restricted network access. Codex can nevertheless modify project files; review the original task, maintain backups or version control, and do not use the watchdog for unattended sensitive operations. Do not interact with the same thread concurrently from another Codex window. This is an unofficial utility, not an OpenAI product or a security-audited application.
+The watchdog rejects server requests for approval or user input. Resumed turns request workspace-write sandboxing and restricted network access. Codex can nevertheless modify project files; review the original task, maintain backups or version control, and do not use the watchdog for unattended sensitive operations. Fully quit Codex Desktop and other clients that own the selected thread before starting the watchdog. Do not reopen the thread until the watchdog finishes. This is an unofficial utility, not an OpenAI product or a security-audited application.
 
 ## Known limitations
 
@@ -82,3 +82,13 @@ Get-Content "$HOME\.codex-watchdog\watchdog.log" -Tail 30
 ```
 
 If troubleshooting, review the log before sharing it. Keep your computer awake until the resumed task finishes. A scheduled shutdown can interrupt an active turn.
+
+## Resume preflight (v0.1.2)
+
+When a conversation fails due to quota, fully quit Codex Desktop and any other Codex client holding that conversation. Codex uses exclusive thread ownership, so leaving an idle desktop app open can cause `thread/resume` to fail with JSON-RPC code `-32600`. Never delete lock files or force a takeover. To test access immediately, without starting a turn or waiting for the quota reset:
+
+```powershell
+python codex_watchdog.py --check-resume
+```
+
+This opens and closes a local app-server session using the same resume request as active mode, without sending a continuation. Active mode also performs this check automatically for quota-failed turns. Error categories distinguish recognized ownership conflicts, provider mismatches, server shutdown and unknown rejections without logging raw messages or personal identifiers. Six new offline tests and Python compilation passed; live Windows resumption remains unverified. Keep the desktop app closed throughout monitoring.

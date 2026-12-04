@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Local Codex quota watchdog. Python 3.9+, standard library only.
-No network client, credential files, password prompts, or persistent logs.
+No network client, credential files or password prompts. Optional local diagnostic log.
 Only the official Codex executable communicates with OpenAI.
 """
 import argparse
@@ -15,7 +15,10 @@ import sys
 import threading
 import time
 
+VERSION = "0.1.1"
 POLL = 60
+LOG_PATH = None
+MAX_READ_RETRIES = 12
 PROMPT = ("Continue the original unfinished task from where the usage limit interrupted "
           "you. Review existing changes first; do not redo completed work. "
           "Stay within the original task and project. Do not access credentials, email, or unrelated "
@@ -25,8 +28,51 @@ class Stop(Exception):
     pass
 
 
+class TransportError(Stop):
+    pass
+
+
+class Idle(Exception):
+    pass
+
+
+class RpcRejected(Stop):
+    def __init__(self, method, error):
+        code = error.get('code')
+        self.code = code if type(code) is int else 0
+        message = str(error.get('message', '')).lower()
+        self.quota = any(x in message for x in ('usage limit', 'usage quota', 'weekly limit', '5-hour limit', 'five-hour limit', 'usagelimitexceeded'))
+        self.transient = self.code in (-32603, -32000, -32001, -32002) and not any(x in message for x in ('unauthorized', 'authentication', 'permission', 'forbidden', 'invalid', 'not found'))
+        self.category = ('quota' if self.quota else 'temporary/server error' if self.transient else 'request rejected')
+        super().__init__(f'Codex rejected {method} (code {self.code}; {self.category}).')
+
+
 def say(message):
-    print(f"[{dt.datetime.now():%H:%M:%S}] {message}", flush=True)
+    # Only call with fixed diagnostics, validated numbers or controlled status values.
+    line = f'[{dt.datetime.now():%Y-%m-%d %H:%M:%S}] {message}'
+    print(line, flush=True)
+    if LOG_PATH is not None:
+        try:
+            with LOG_PATH.open('a', encoding='utf-8') as log:
+                log.write(line + '\n')
+        except OSError:
+            pass  # Logging must not stop monitoring.
+
+
+def setup_log(disabled):
+    global LOG_PATH
+    if disabled:
+        return
+    try:
+        folder = Path.home() / '.codex-watchdog'
+        folder.mkdir(exist_ok=True)
+        path = folder / 'watchdog.log'
+        if path.exists() and path.stat().st_size > 256 * 1024:
+            path.write_text('', encoding='utf-8')
+        LOG_PATH = path
+        print('Local diagnostic log: ~/.codex-watchdog/watchdog.log')
+    except OSError:
+        print('Local diagnostic log unavailable; continuing without it.')
 
 
 def executable(override):
@@ -70,7 +116,7 @@ class Server:
         threading.Thread(target=self.reader, daemon=True).start()
         try:
             self.call('initialize', {'clientInfo': {'name': 'local_quota_watchdog',
-                      'title': 'Local Codex Watchdog', 'version': '1.0.0'}})
+                      'title': 'Local Codex Watchdog', 'version': VERSION}})
             self.send({'method': 'initialized', 'params': {}})
             return self
         except BaseException:
@@ -90,16 +136,19 @@ class Server:
             self.messages.put(None)
 
     def send(self, data):
-        self.proc.stdin.write(json.dumps(data, ensure_ascii=True) + '\n')
-        self.proc.stdin.flush()
+        try:
+            self.proc.stdin.write(json.dumps(data, ensure_ascii=True) + '\n')
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            raise TransportError('Codex connection could not accept a request.') from None
 
     def receive(self, timeout=120):
         try:
             msg = self.messages.get(timeout=timeout)
         except queue.Empty:
-            raise Stop('Codex did not respond. Stopping rather than submitting a duplicate turn.')
+            raise Idle('No event received within the polling interval.')
         if msg is None:
-            raise Stop('Codex connection closed. Check Codex before restarting the watchdog.')
+            raise TransportError('Codex connection closed.')
         if 'id' in msg and 'method' in msg:
             # Never grant a tool permission or provide credentials/input automatically.
             self.send({'id': msg['id'], 'error': {'code': -32603,
@@ -115,12 +164,15 @@ class Server:
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
-                raise Stop(f'Codex timed out during {method}. No automatic retry of this request.')
-            msg = self.receive(left)
+                raise TransportError(f'Codex timed out during {method}.')
+            try:
+                msg = self.receive(left)
+            except Idle:
+                raise TransportError(f'Codex timed out during {method}.') from None
             if msg.get('id') == ident:
                 if 'error' in msg:
-                    code = msg['error'].get('code', 'unknown')
-                    raise Stop(f'Codex rejected {method} (code {code}). Check your CLI version/login.')
+                    error = msg['error']
+                    raise RpcRejected(method, error if isinstance(error, dict) else {})
                 return msg.get('result', {})
             # Only retain completion/error events that can arrive before the turn/start reply.
             if msg.get('method') in ('turn/completed', 'error'):
@@ -153,6 +205,9 @@ def choose(exe, supplied):
             rows = s.call('thread/list', {'limit': 30, 'archived': False,
                                           'currentAccountOnly': True,
                                           'sourceKinds': ['cli', 'vscode', 'exec', 'appServer']}).get('data', [])
+            # Preserve the first occurrence of each actual thread ID.
+            seen = set()
+            rows = [t for t in rows if t.get('id') and not (t['id'] in seen or seen.add(t['id']))]
             if not rows:
                 raise Stop('No local Codex sessions found. Check that CLI and desktop use the same local history.')
             print('\nRecent local Codex sessions (displayed only on this computer):')
@@ -210,6 +265,8 @@ def quota_state(result, now=None):
         if not isinstance(used, (int, float)) or not 0 <= used <= 100:
             raise Stop('Unexpected quota percentage; refusing to resume.')
         duration = w.get('windowDurationMins')
+        if type(duration) is not int or duration <= 0:
+            duration = None
         labels.append(f'{duration or "?"} min: {used:g}% used')
         if used >= 100:
             reset = w.get('resetsAt')
@@ -220,44 +277,68 @@ def quota_state(result, now=None):
     if blocked:
         when = max(blocked)
         desc += ' | next eligible reset: ' + dt.datetime.fromtimestamp(when).astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')
-        return False, max(30, min(900, when - now + 5)), desc
+        return False, max(15, min(300, when - now + 5)), desc
     if bucket.get('rateLimitReachedType') or bucket.get('spendControlReached'):
         return False, POLL, desc + ' | server still reports a limit'
     return True, 0, desc
 
 
-def resume(s, thread_id, cwd):
-    # Explicit, user-consented workspace sandbox; no full-access mode.
+def prepare_resume(s, thread_id, cwd, failed_id):
+    # No continuation has been sent yet; read-only checks can be retried safely.
+    say('Opening the selected Codex conversation.')
     r = s.call('thread/resume', {'threadId': thread_id, 'excludeTurns': True,
                                 'cwd': cwd, 'sandbox': 'workspace-write',
                                 'approvalPolicy': 'on-request'})
     if r.get('thread', {}).get('id') != thread_id:
         raise Stop('Unexpected resumed thread ID.')
+    current = latest(s, thread_id)
+    if not current or current.get('id') != failed_id or not quota_failure(current):
+        raise Stop('The selected session changed. No continuation sent.')
     s.pending.clear()
+
+
+def resume(s, thread_id, cwd):
+    # From here, a lost reply is ambiguous. Never automatically resubmit.
+    say('Submitting one continuation to the original conversation.')
     response = s.call('turn/start', {'threadId': thread_id,
         'input': [{'type': 'text', 'text': PROMPT}], 'cwd': cwd,
         'approvalPolicy': 'on-request', 'sandboxPolicy': {
             'type': 'workspaceWrite', 'writableRoots': [cwd], 'networkAccess': False}})
-    turn_id = response.get('turn', {}).get('id')
+    turn = response.get('turn') or {}
+    turn_id = turn.get('id')
     if not turn_id:
         raise Stop('No turn ID returned. Check Codex; do not retry blindly.')
-    say('Codex is working in the original conversation. Ctrl+C stops the watchdog.')
+    say('Continuation accepted by Codex.')
+    if turn.get('status') in ('completed', 'failed', 'interrupted'):
+        return turn
     last_heartbeat = time.monotonic()
     while True:
         if s.pending:
             msg = s.pending.pop(0)
         else:
-            # Long turns can legitimately produce no events for a while.
             try:
-                msg = s.receive(600)
-            except Stop:
-                raise
+                msg = s.receive(POLL)
+            except Idle:
+                # A quiet turn is not a disconnect. Keep its server alive and read status.
+                say('No recent events; checking the accepted turn.')
+                try:
+                    current = latest(s, thread_id)
+                except (TransportError, RpcRejected):
+                    if s.proc.poll() is not None:
+                        raise TransportError('Codex connection closed after continuation.')
+                    say('Status check unavailable; waiting for the accepted turn.')
+                    continue
+                if current and current.get('id') == turn_id and current.get('status') in ('completed', 'failed', 'interrupted'):
+                    return current
+                if current and current.get('id') != turn_id:
+                    raise Stop('The session changed after continuation. Check Codex.')
+                continue
         p = msg.get('params') or {}
         if msg.get('method') == 'turn/completed' and p.get('threadId') == thread_id:
             turn = p.get('turn') or {}
             if turn.get('id') == turn_id:
                 return turn
-        if time.monotonic() - last_heartbeat >= 60:
+        if time.monotonic() - last_heartbeat >= POLL:
             say('Codex turn still in progress...')
             last_heartbeat = time.monotonic()
 
@@ -266,48 +347,70 @@ def watch(exe, thread_id, cwd, dry_run):
     last_seen = None
     last_attempt = None
     unblocked_attempts = 0
+    read_failures = 0
     while True:
-        with Server(exe) as s:
-            turn = latest(s, thread_id)
-            if not turn:
-                raise Stop('No existing turn to monitor. Send your task in Codex first.')
-            status, tid = turn.get('status'), turn.get('id')
-            if not tid:
-                raise Stop('Missing turn ID.')
-            if (tid, status) != last_seen:
-                say(f'Latest turn status: {status}')
-                last_seen = tid, status
-            if status == 'completed':
-                say('Turn completed normally. No continuation sent.'); return
-            if status == 'inProgress':
-                delay = POLL
-            elif not quota_failure(turn):
-                raise Stop('Latest turn is not a recognized usage-limit failure. No continuation sent.')
-            else:
-                if tid == last_attempt:
-                    raise Stop('The same failed turn was already submitted for resume. Stopping to prevent duplicates.')
-                ready, delay, desc = quota_state(s.call('account/rateLimits/read'))
-                say(desc)
-                if not ready:
-                    unblocked_attempts = 0
-                if ready:
-                    if unblocked_attempts >= 2:
-                        raise Stop('Repeated quota failures despite reported available quota. Check Codex.')
-                    # Confirm the turn has not changed during the quota read.
-                    current = latest(s, thread_id)
-                    if not current or current.get('id') != tid or not quota_failure(current):
-                        raise Stop('The selected session changed. No continuation sent.')
-                    if dry_run:
-                        say('DRY RUN: would resume this exact conversation now. Nothing sent.'); return
-                    last_attempt = tid
-                    unblocked_attempts += 1
-                    final = resume(s, thread_id, cwd)
-                    if final.get('status') == 'completed':
-                        say('Codex completed its turn. Watchdog finished.'); return
-                    if not quota_failure(final):
-                        raise Stop('Codex stopped for a non-quota reason. Check the original conversation.')
-                    say('Usage limit reached again; waiting for the next eligible reset.')
+        phase = 'monitor'
+        try:
+            with Server(exe) as s:
+                turn = latest(s, thread_id)
+                if not turn:
+                    raise Stop('No existing turn to monitor. Send your task in Codex first.')
+                status, tid = turn.get('status'), turn.get('id')
+                if not tid:
+                    raise Stop('Missing turn ID.')
+                if (tid, status) != last_seen:
+                    safe_status = status if status in ('completed', 'failed', 'inProgress', 'interrupted') else 'unknown'
+                    say(f'Latest turn status: {safe_status}')
+                    last_seen = tid, status
+                if status == 'completed':
+                    say('Turn completed normally. No continuation sent.'); return
+                if status == 'inProgress':
                     delay = POLL
+                elif not quota_failure(turn):
+                    raise Stop('Latest turn is not a recognized usage-limit failure. No continuation sent.')
+                else:
+                    if tid == last_attempt:
+                        raise Stop('The same failed turn was already submitted for resume. Stopping to prevent duplicates.')
+                    ready, delay, desc = quota_state(s.call('account/rateLimits/read'))
+                    say(desc)
+                    if not ready:
+                        unblocked_attempts = 0
+                        say(f'Waiting {int(delay)} seconds before checking quota again.')
+                    else:
+                        if unblocked_attempts >= 3:
+                            raise Stop('Repeated quota failures despite reported available quota. Check Codex.')
+                        current = latest(s, thread_id)
+                        if not current or current.get('id') != tid or not quota_failure(current):
+                            raise Stop('The selected session changed. No continuation sent.')
+                        say('Quota available; preparing continuation.')
+                        if dry_run:
+                            say('DRY RUN: would resume this exact conversation now. Nothing sent.'); return
+                        # Reopen the original thread and revalidate it before the write.
+                        prepare_resume(s, thread_id, cwd, tid)
+                        phase = 'submitted'
+                        last_attempt = tid
+                        unblocked_attempts += 1
+                        final = resume(s, thread_id, cwd)
+                        if final.get('status') == 'completed':
+                            say('Codex completed its turn. Watchdog finished.'); return
+                        if not quota_failure(final):
+                            raise Stop('Codex stopped for a non-quota reason. Check the original conversation.')
+                        say('Usage limit reached again; waiting for the next eligible reset.')
+                        delay = POLL
+            read_failures = 0
+        except (TransportError, RpcRejected, OSError, subprocess.SubprocessError) as error:
+            if phase == 'submitted':
+                # The request might already have been accepted. Do not send another one.
+                say('Continuation may have been submitted. No automatic retry; check Codex.')
+                raise
+            if isinstance(error, RpcRejected) and not (error.transient or error.quota):
+                raise
+            read_failures += 1
+            if read_failures > MAX_READ_RETRIES:
+                raise Stop('Repeated connection or server failures before submission. Check Codex.') from None
+            reason = str(error) if isinstance(error, (TransportError, RpcRejected)) else type(error).__name__
+            delay = min(300, 15 * 2 ** min(read_failures - 1, 5))
+            say(f'{reason} Retrying before submission ({read_failures}/{MAX_READ_RETRIES}) in {delay} seconds.')
         time.sleep(delay)
 
 
@@ -316,7 +419,11 @@ def main():
     p.add_argument('--codex', help='Path to your trusted official Codex CLI executable')
     p.add_argument('--thread', help='Exact local thread ID (otherwise choose from a list)')
     p.add_argument('--dry-run', action='store_true', help='Monitor but never submit a message')
+    p.add_argument('--no-log', action='store_true', help='Disable local diagnostic log')
+    p.add_argument('--version', action='version', version=VERSION)
     args = p.parse_args()
+    setup_log(args.no_log)
+    say(f'Codex Watchdog v{VERSION} started.')
     try:
         exe = executable(args.codex)
         print('Codex executable:', exe)
